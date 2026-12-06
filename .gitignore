@@ -1,0 +1,18 @@
+# downloaded data (large, re-downloadable)
+ai5286_data/
+*.grib2
+*.grib
+*.part
+*.tmp
+*.idx
+*.index
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db
