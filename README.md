@@ -12,7 +12,7 @@ It was built for the course project *Stress-Testing Weather Models on the Tibeta
 - **Consistent variables**: older AIFS open data has geopotential `z` instead of geopotential height `gh`. The script converts it with `gh = z / 9.80665`, so both models always contain the same variables.
 - **Met.3D check**: verifies the rules Met.3D needs (regular lon-lat grid, same area, same levels and same variables in every file) and builds one folder per model to load.
 - **Records everything**: `manifest.csv` lists every file with its source, variables and size, and a log file is written for each day.
-- **Works on Windows and Linux**: on Linux, files can also be cropped to the study region with CDO.
+- **Crops to the study region**: only the grid is cut (about 85% smaller); every other piece of GRIB metadata stays as ECMWF wrote it. Works on Windows and Linux.
 
 ## Installation
 
@@ -20,12 +20,6 @@ Python 3.10 or newer is required.
 
 ```bash
 pip install -r requirements.txt
-```
-
-Optional, Linux only, to crop files to the study region (about 90% smaller):
-
-```bash
-sudo apt install cdo libeccodes-tools
 ```
 
 ## Quick start
@@ -58,7 +52,7 @@ Run without `--mode` to get an interactive menu.
 | `check` | Met.3D compatibility check | `--mode check` |
 | `prep` | Builds one folder per model (and period) for Met.3D | `--mode prep --start 2025-09-28 --end 2025-10-05` |
 | `fix` | Converts `z` to `gh` in files already downloaded | `--mode fix` |
-| `crop` | Crops global files to the study region (needs CDO) | `--mode crop` |
+| `crop` | Crops files that are still global to the study region | `--mode crop` |
 
 Options for the download modes:
 
@@ -68,7 +62,7 @@ Options for the download modes:
 | `--runs 0 6 12 18` | Forecast start times (UTC) | all four |
 | `--lead 120` | Hours ahead, a multiple of 6 | 120 |
 | `--root PATH` | Data folder | `~/ai5286_data` |
-| `--no-crop` | Keep files global even if CDO is installed | off |
+| `--no-crop` | Keep files global | off |
 
 ### Preset events
 
@@ -109,7 +103,7 @@ Each file holds one forecast run with all of its time steps.
 | Pressure-level variables | `u`, `v` (wind), `w` (vertical velocity), `t` (temperature), `q` (specific humidity), `gh` (geopotential height) |
 | Surface variables | `tp` (total precipitation), `msl` (mean sea-level pressure), `sp` (surface pressure) |
 | Format | GRIB2 |
-| Crop region (with CDO) | 0° to 110°E, 10° to 50°N |
+| Crop region | 0° to 110°E, 10° to 50°N (0.25° grid: 441 × 161 points) |
 
 To change the variables, levels or region, edit the `Config` class at the top of the script.
 
@@ -120,7 +114,8 @@ To change the variables, levels or region, edit the `Config` class at the top of
 - **Older AIFS**: has `z` instead of `gh`. It is converted automatically and logged as a `FIX` line.
 - **Precipitation**: `tp` is accumulated from the start of the forecast. For 6-hourly totals, subtract consecutive steps.
 - **Compression**: the files use CCSDS compression. Met.3D's ecCodes needs AEC support to read them (the conda-forge build has it).
-- **Size without cropping**: roughly 150 to 230 MB per model run for 24 h ahead, and about 1 GB for 120 h.
+- **Size**: global, roughly 150 to 230 MB per model run for 24 h ahead (about 1 GB for 120 h). Cropped, about 15% of that.
+- **Why not CDO for cropping**: CDO failed on ECMWF's accumulated precipitation (`tp`) and changed the data type of AIFS files, which Met.3D needs. The script therefore crops with ecCodes and changes only the grid.
 
 ## Loading the data in Met.3D
 
@@ -133,7 +128,7 @@ To change the variables, levels or region, edit the `Config` class at the top of
 
 | Message | Meaning |
 |---|---|
-| `CDO not found -> files stay global` | Expected on Windows. Files are not cropped. |
+| `eccodes missing -> files stay global` | Run `pip install eccodes`, then `--mode crop`. |
 | `503 Service Unavailable` or `SlowDown` | The server is busy. The script retries and then moves to the next server. |
 | `No index entries for param=gh` | Older AIFS has no `gh`. The `z` field is converted automatically. |
 | `NOTE ... has no: ...` | A variable is missing from that file. Check it with `--mode check`. |
@@ -147,7 +142,7 @@ To change the variables, levels or region, edit the `Config` class at the top of
 | `RunJob` | One file to download (model, date, run, levels or surface) |
 | `JobPlanner` | Turns a request into a list of `RunJob`s |
 | `Downloader` | Chooses servers, downloads, retries, skips existing files, fixes and verifies |
-| `Cropper` | Crops files to the region with CDO |
+| `Cropper`, `crop_grib` | Crops files to the region with ecCodes, keeping all other metadata |
 | `Manifest` | Writes `manifest.csv` |
 | `SourceTester` | `--mode test` |
 | `Met3DPrep` | Met.3D compatibility check and folders |

@@ -27,7 +27,7 @@ Folder layout (one place for everything, files never duplicated):
 
 Setup:
     pip install ecmwf-opendata
-    sudo apt install cdo          (optional: crops files to our region, saves ~90% disk)
+    pip install eccodes           (reads/checks files and crops them to our region, ~85% smaller)
 """
 
 from __future__ import annotations
@@ -279,28 +279,87 @@ class Manifest:
             ])
 
 
+def crop_grib(file: Path, box: tuple[float, float, float, float]) -> bool:
+    """Cut every message of a regular lat-lon GRIB file to box = (lon1, lon2, lat1, lat2).
+
+    Only the grid is changed (Ni, Nj, first/last lat/lon and the values). Every other key
+    (data type, accumulation info for tp, packing, ECMWF local section) is kept as it is,
+    which CDO does not guarantee. Returns True if the file was changed."""
+    import eccodes
+    import numpy as np
+    lon1, lon2, lat1, lat2 = box
+    g = lambda h, k: eccodes.codes_get(h, k)  # noqa: E731
+    changed = False
+    tmp = file.with_name(file.name + ".tmp")
+    try:
+        with open(tmp, "wb") as dst:
+            for h in grib_messages(file):
+                try:
+                    if g(h, "gridType") != "regular_ll":
+                        raise ValueError(f"grid type {g(h, 'gridType')} is not regular_ll")
+                    if g(h, "iScansNegatively") or g(h, "jScansPositively") \
+                            or g(h, "jPointsAreConsecutive"):
+                        raise ValueError("unsupported scanning mode")
+                    ni, nj = g(h, "Ni"), g(h, "Nj")
+                    di = g(h, "iDirectionIncrementInDegrees")
+                    dj = g(h, "jDirectionIncrementInDegrees")
+                    lats = g(h, "latitudeOfFirstGridPointInDegrees") - np.arange(nj) * dj
+                    lons = g(h, "longitudeOfFirstGridPointInDegrees") + np.arange(ni) * di
+                    rel = np.mod(lons - lon1 + 1e-6, 360.0) - 1e-6     # distance east of lon1
+                    ii = np.where(rel <= (lon2 - lon1) + 1e-6)[0]
+                    jj = np.where((lats >= lat1 - 1e-6) & (lats <= lat2 + 1e-6))[0]
+                    if ii.size == 0 or jj.size == 0:
+                        raise ValueError("crop region is outside the grid")
+                    if np.any(np.diff(ii) != 1):
+                        raise ValueError("crop region crosses the grid's longitude seam")
+                    if ii.size != ni or jj.size != nj:
+                        vals = eccodes.codes_get_values(h).reshape(nj, ni)
+                        sub = vals[jj[0]:jj[-1] + 1, ii[0]:ii[-1] + 1]
+                        lo_first = float(np.mod(lons[ii[0]], 360.0))          # GRIB2 stores 0..360
+                        lo_last = float(np.mod(lo_first + (sub.shape[1] - 1) * di, 360.0))
+                        eccodes.codes_set(h, "Ni", int(sub.shape[1]))
+                        eccodes.codes_set(h, "Nj", int(sub.shape[0]))
+                        eccodes.codes_set(h, "latitudeOfFirstGridPointInDegrees", float(lats[jj[0]]))
+                        eccodes.codes_set(h, "latitudeOfLastGridPointInDegrees", float(lats[jj[-1]]))
+                        eccodes.codes_set(h, "longitudeOfFirstGridPointInDegrees", lo_first)
+                        eccodes.codes_set(h, "longitudeOfLastGridPointInDegrees", lo_last)
+                        eccodes.codes_set_values(h, sub.ravel())
+                        changed = True
+                    dst.write(eccodes.codes_get_message(h))
+                finally:
+                    eccodes.codes_release(h)
+        if changed:
+            safe_replace(tmp, file)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return changed
+
+
 class Cropper:
-    """Cuts global files down to our region with CDO (if installed)."""
+    """Cuts global files down to our region with ecCodes (pip install eccodes).
+    Works on Windows and Linux and keeps all GRIB metadata intact."""
 
     def __init__(self, cfg: Config, log: logging.Logger):
-        self.enabled = cfg.crop and shutil.which("cdo") is not None
-        self.box = ",".join(str(x) for x in cfg.crop_box)
+        try:
+            import eccodes  # noqa: F401
+            have_eccodes = True
+        except Exception:  # noqa: BLE001
+            have_eccodes = False
+        self.enabled = cfg.crop and have_eccodes
+        self.box = cfg.crop_box
         self.log = log
-        if cfg.crop and not self.enabled:
-            log.info("CDO not found -> files stay global (install: sudo apt install cdo)")
+        if cfg.crop and not have_eccodes:
+            log.info("eccodes missing -> files stay global (pip install eccodes)")
 
     def crop(self, file: Path) -> bool:
         if not self.enabled:
             return False
-        tmp = file.with_name(file.name + ".tmp")
-        res = subprocess.run(["cdo", "-s", f"sellonlatbox,{self.box}", str(file), str(tmp)],
-                             capture_output=True, text=True)
-        if res.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
-            safe_replace(tmp, file)
+        try:
+            crop_grib(file, self.box)
             return True
-        self.log.info(f"   crop failed, keeping global file ({res.stderr.strip()[:120]})")
-        tmp.unlink(missing_ok=True)
-        return False
+        except Exception as e:  # noqa: BLE001
+            self.log.info(f"   crop failed, keeping global file ({str(e)[:150]})")
+            return False
 
 
 class Downloader:
@@ -610,10 +669,10 @@ class Met3DPrep:
 
 
 def crop_existing(cfg: Config, cropper: "Cropper", log: logging.Logger) -> None:
-    """Crop files that were downloaded global (e.g. on Windows) - run later where CDO exists.
+    """Crop files that were downloaded global (e.g. with --no-crop or before eccodes was installed).
     Crops ALL global files, so data/ stays consistent for Met.3D."""
     if not cropper.enabled:
-        log.info("Needs CDO (Linux: sudo apt install cdo). Nothing done.")
+        log.info("Needs the eccodes package (pip install eccodes). Nothing done.")
         return
     files = sorted(f for f in cfg.data_dir.rglob("*.grib2") if is_data_file(f))
     done = 0
@@ -807,7 +866,7 @@ def main():
   py ecmwf_downloader.py --mode event --event wd_himalaya_dec2026 --runs 0 12
   py ecmwf_downloader.py --mode range --start 2025-10-01 --end 2025-10-05 --models ifs
   py ecmwf_downloader.py --mode summary | check | prep
-  py ecmwf_downloader.py --mode crop      (later, on Linux with CDO: shrink global files)
+  py ecmwf_downloader.py --mode crop      (shrink global files to the study region)
   py ecmwf_downloader.py --mode fix       (convert old AIFS z -> gh in existing files)""")
     p.add_argument("--mode", choices=["test", "current", "date", "range", "event",
                                       "summary", "check", "prep", "crop", "fix"],
